@@ -3,16 +3,12 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mount.h>
-#include <sys/stat.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <android/log.h>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
-#include <fstream>
-#include <sstream>
-#include <cstring>
-#include <cerrno>
 
 #include "zygisk.hpp"
 
@@ -20,6 +16,8 @@ using zygisk::Api;
 using zygisk::AppSpecializeArgs;
 
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "AutoUnLoop", __VA_ARGS__)
+
+static const char* CONFIG_PATH = "/data/adb/modules/autounloop_perapp/config.conf";
 
 static std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -30,11 +28,14 @@ static std::string trim(const std::string& s) {
 
 static std::vector<std::string> split(const std::string& s, char sep) {
     std::vector<std::string> out;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, sep)) {
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t pos = s.find(sep, start);
+        std::string item = (pos == std::string::npos) ? s.substr(start) : s.substr(start, pos - start);
         item = trim(item);
         if (!item.empty()) out.push_back(item);
+        if (pos == std::string::npos) break;
+        start = pos + 1;
     }
     return out;
 }
@@ -47,15 +48,17 @@ struct Config {
 
 static Config parse_config(const std::string& text) {
     Config cfg;
-    std::stringstream ss(text);
-    std::string line;
-    while (std::getline(ss, line)) {
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t pos = text.find('\n', start);
+        std::string line = (pos == std::string::npos) ? text.substr(start) : text.substr(start, pos - start);
         line = trim(line);
+        start = (pos == std::string::npos) ? text.size() : pos + 1;
         if (line.empty() || line[0] == '#') continue;
-        auto pos = line.find('=');
-        if (pos == std::string::npos) continue;
-        std::string k = trim(line.substr(0, pos));
-        std::string v = trim(line.substr(pos + 1));
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trim(line.substr(0, eq));
+        std::string v = trim(line.substr(eq + 1));
         if (k == "enable") cfg.enable = (v == "1");
         else if (k == "packages") cfg.packages = split(v, ',');
         else if (k == "loopdev") cfg.loopdev = v;
@@ -64,19 +67,22 @@ static Config parse_config(const std::string& text) {
 }
 
 static std::string find_mount_point(const std::string& dev) {
-    std::ifstream f("/proc/self/mounts");
+    FILE* f = fopen("/proc/self/mounts", "r");
     if (!f) return "";
-    std::string line;
-    while (std::getline(f, line)) {
-        std::istringstream iss(line);
-        std::string src, mp;
-        iss >> src >> mp;
-        if (src == dev) return mp;
+    char line[1024];
+    std::string result;
+    while (fgets(line, sizeof(line), f)) {
+        char src[512], mp[512];
+        if (sscanf(line, "%511s %511s", src, mp) == 2) {
+            if (dev == src) {
+                result = mp;
+                break;
+            }
+        }
     }
-    return "";
+    fclose(f);
+    return result;
 }
-
-static const char* CONFIG_PATH = "/data/adb/modules/autounloop_perapp/config.conf";
 
 static std::string read_config_via_companion(Api* api) {
     int fd = api->connectCompanion();
@@ -114,7 +120,7 @@ public:
         if (!target) return;
 
         if (unshare(CLONE_NEWNS) != 0) {
-            LOGD("unshare failed for %s: %s", pkg_str.c_str(), strerror(errno));
+            LOGD("unshare failed for %s", pkg_str.c_str());
             return;
         }
         mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr);
@@ -122,11 +128,11 @@ public:
         std::string mp = find_mount_point(cfg.loopdev);
         if (!mp.empty()) {
             if (umount2(mp.c_str(), MNT_DETACH) == 0)
-                LOGD("umounted %s (%s) for %s", mp.c_str(), cfg.loopdev.c_str(), pkg_str.c_str());
+                LOGD("umounted %s for %s", mp.c_str(), pkg_str.c_str());
             else
-                LOGD("umount %s failed: %s", mp.c_str(), strerror(errno));
+                LOGD("umount %s failed", mp.c_str());
         } else {
-            LOGD("no mount point for %s for %s", cfg.loopdev.c_str(), pkg_str.c_str());
+            LOGD("no mount point for %s", cfg.loopdev.c_str());
         }
     }
 
@@ -138,14 +144,15 @@ private:
 REGISTER_ZYGISK_MODULE(AutoUnLoopModule)
 
 static void companion_entry(int fd) {
-    std::ifstream f(CONFIG_PATH);
-    std::string content;
+    FILE* f = fopen(CONFIG_PATH, "r");
     if (f) {
-        std::stringstream ss;
-        ss << f.rdbuf();
-        content = ss.str();
+        char buf[1024];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            write(fd, buf, n);
+        }
+        fclose(f);
     }
-    write(fd, content.data(), content.size());
     close(fd);
 }
 
