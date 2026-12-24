@@ -1,0 +1,6 @@
+id=autounloop_perapp
+name=AutoUnLoop PerApp
+version=v1.0
+versionCode=1
+author=BJWYF
+description=可视化管理：对指定APP隐藏loop4挂载，不全局卸载
